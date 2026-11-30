@@ -34,6 +34,20 @@ if (Platform.OS === 'android') {
   Razorpay = require('react-native-customui').default;
 }
 
+function normalizeUpiAppsPayload(payload) {
+  const list = Array.isArray(payload?.data)
+    ? payload.data
+    : (Array.isArray(payload) ? payload : []);
+  const packages = [];
+  list.forEach((app) => {
+    const pkg = app?.packageName || app?.package_name || (typeof app === 'string' ? app : '');
+    if (pkg && packages.indexOf(pkg) === -1) {
+      packages.push(pkg);
+    }
+  });
+  return packages;
+}
+
 const PayWall = ({ route }) => {
 
   const navigation = useNavigation();
@@ -50,6 +64,9 @@ const PayWall = ({ route }) => {
   const [source, setSource] = useState('other');
     const [selectedPackage, setSelectedPackage] = useState(null);
     const [showPaymentText, setShowPaymentText] = useState(false);
+  // Cached installed UPI package names for this paywall session (Android Custom UI).
+  const upiAppsRef = useRef({ packages: null, promise: null });
+  const webviewRef = useRef();
 
 
 
@@ -142,6 +159,64 @@ const PayWall = ({ route }) => {
     return '';
   };
 
+  const prefetchInstalledUpiApps = () => {
+    if (Platform.OS !== 'android' || !Razorpay || typeof Razorpay.getAppsWhichSupportUPI !== 'function') {
+      upiAppsRef.current = { packages: [], promise: Promise.resolve([]) };
+      return upiAppsRef.current.promise;
+    }
+    if (upiAppsRef.current.promise) {
+      return upiAppsRef.current.promise;
+    }
+    const promise = new Promise((resolve) => {
+      try {
+        Razorpay.getAppsWhichSupportUPI((data) => {
+          const packages = normalizeUpiAppsPayload(data);
+          upiAppsRef.current.packages = packages;
+          LogData("Paywall getAppsWhichSupportUPI", { count: packages.length, packages });
+          resolve(packages);
+        });
+      } catch (error) {
+        LogError("Paywall getAppsWhichSupportUPI catch", error);
+        upiAppsRef.current.packages = [];
+        resolve([]);
+      }
+    });
+    upiAppsRef.current.promise = promise;
+    return promise;
+  };
+
+  const injectUpiAppsIntoWebView = (packages) => {
+    if (!webviewRef.current || Platform.OS !== 'android') {
+      return;
+    }
+    const list = Array.isArray(packages) ? packages : [];
+    const js = `
+      (function() {
+        try {
+          window.UPI_APPS = ${JSON.stringify(list)};
+          if (typeof window.applyUpiAppsFilter === 'function') {
+            window.applyUpiAppsFilter();
+          }
+        } catch (e) {}
+        true;
+      })();
+    `;
+    try {
+      webviewRef.current.injectJavaScript(js);
+    } catch (error) {
+      LogError("Paywall injectUpiAppsIntoWebView catch", error);
+    }
+  };
+
+  const syncUpiAppsToWebView = () => {
+    if (Platform.OS !== 'android') {
+      return;
+    }
+    prefetchInstalledUpiApps().then((packages) => {
+      injectUpiAppsIntoWebView(packages);
+    });
+  };
+
   const getPaywallUrl = () => {
     if (route.params) {
       const { intent } = route.params;
@@ -153,6 +228,8 @@ const PayWall = ({ route }) => {
         setTitle(intent.title)
         setSource(intent.source)
         setshowLoading(true)
+        // Parallel with action 2: discover installed UPI apps (not sent in action 2).
+        prefetchInstalledUpiApps();
         const resp = getPaymentConfig(intent.url, USER_UUID, intent.contentgroup)
         // const paywallurl = resp.data.data.paywallurl
         if (resp) {
@@ -541,7 +618,7 @@ if (paramData.action == "events") {
               if (partnerpagecalled) {
                 partnerpagecalled = false
                     const options = paramData.options;
-                        const transformed = transformRazorpayOptions(options);
+                const selectedUpiPkg = paramData.upi_app_package_name || '';
 
                 const callback = (result) => {
 
@@ -555,23 +632,27 @@ if (paramData.action == "events") {
 
                 }
 
-
-               hasUpiApps().then((upiAvailable) => {
-                 // UPI apps → CustomUI intent; no UPI → native Standard Checkout
-                 if (upiAvailable && Razorpay) {
-                   LogData("Razorpay.open CALLLED");
-
+               // Use cached/installed UPI list: selected package → Custom UI direct intent;
+               // otherwise Standard Checkout (no UPI / card / QR / any-UPI).
+               prefetchInstalledUpiApps().then((packages) => {
+                 const hasSelectedPkg = !!(selectedUpiPkg && packages.indexOf(selectedUpiPkg) !== -1);
+                 if (hasSelectedPkg && Razorpay) {
+                   const transformed = transformRazorpayOptions(options, selectedUpiPkg);
+                   LogData("Razorpay.open CALLLED", { upi_app_package_name: selectedUpiPkg });
                    Razorpay.open(transformed)
                      .then((data) => {
                        LogData("Payment success:", data);
                        callback(data);
                      })
                      .catch((error) => {
-                       LogData("Payment failed:", error);
-                       callback({ error });
+                       LogData("Payment failed, falling back to Standard Checkout:", error);
+                       invokeRazorpay(options, callback);
                      });
                  } else {
-                   LogData("invokeRazorpay CALLLED");
+                   LogData("invokeRazorpay CALLLED", {
+                     reason: selectedUpiPkg ? 'package_not_installed' : 'no_upi_package',
+                     upiCount: packages.length,
+                   });
                    invokeRazorpay(options, callback);
                  }
                });
@@ -674,32 +755,7 @@ if (paramData.action == "events") {
     // alert(data.nativeEvent.data);
   }
 
-  async function hasUpiApps() {
-  try {
-    return await Linking.canOpenURL("upi://pay"); 
-  } catch (e) {
-    return false;
-  }
-}
-
-// function transformRazorpayOptions(original) {
-//   return {
-//     currency: original.currency,
-//     amount: original.amount,
-//     key_id: original.key,
-//     method: "upi",
-//     description: original.description.toString(),
-//     subscription_id: original.subscription_id,
-//     "_[flow]": "intent",
-
-//     contact: original?.prefill?.contact || "",
-//     email: original?.prefill?.email || "",
-
-//     notes: original.notes
-//   };
-// }
-
-function transformRazorpayOptions(original) {
+function transformRazorpayOptions(original, upiAppPackageName) {
   const result = {
     currency: original.currency,
     amount: original.amount,
@@ -711,10 +767,13 @@ function transformRazorpayOptions(original) {
   };
   if (original.subscription_id) {
     result.subscription_id = original.subscription_id;
-    result.method = "upi";
-    result["_[flow]"] = "intent";
   } else if (original.order_id) {
     result.order_id = original.order_id;
+  }
+  if (upiAppPackageName) {
+    result.method = "upi";
+    result["_[flow]"] = "intent";
+    result.upi_app_package_name = upiAppPackageName;
   }
   return result;
 }
@@ -754,8 +813,6 @@ navigation.replace("HomeScreen")
   return null;
 }
 
-
-  const webviewRef = useRef();
   const appWasOpenedRef = useRef(false); // ← add this line
 
 
@@ -871,11 +928,13 @@ onShouldStartLoadWithRequest={(request) => {
           }
           onLoad={() => {
             setshowLoading(false)
+            syncUpiAppsToWebView()
             //  webviewRef.current.postMessage("synctxn");
           }}
 
           onLoadEnd={()=>{
              setshowLoading(false)
+             syncUpiAppsToWebView()
           }}
 
           javaScriptEnabled
