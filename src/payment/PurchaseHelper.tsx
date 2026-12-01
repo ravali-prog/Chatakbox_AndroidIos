@@ -316,20 +316,20 @@ export const queryGoogleProductDetails = async (skus: string[]) => {
       products,
     });
 
-    // TEMP DEBUG: query each SKU alone to see which Play accepts (revert after debug)
-    for (const sku of list) {
-      try {
-        const one = await getSubscriptions({ skus: [sku] });
-        LogData('GP_QUERY_PRODUCT_DETAILS_ONE', {
-          sku,
-          count: Array.isArray(one) ? one.length : -1,
-          productId: one?.[0]?.productId,
-          products: one,
-        });
-      } catch (oneErr) {
-        LogError('GP_QUERY_PRODUCT_DETAILS_ONE_FAIL', { sku, error: oneErr });
-      }
-    }
+    // // TEMP DEBUG: query each SKU alone to see which Play accepts (revert after debug)
+    // for (const sku of list) {
+    //   try {
+    //     const one = await getSubscriptions({ skus: [sku] });
+    //     LogData('GP_QUERY_PRODUCT_DETAILS_ONE', {
+    //       sku,
+    //       count: Array.isArray(one) ? one.length : -1,
+    //       productId: one?.[0]?.productId,
+    //       products: one,
+    //     });
+    //   } catch (oneErr) {
+    //     LogError('GP_QUERY_PRODUCT_DETAILS_ONE_FAIL', { sku, error: oneErr });
+    //   }
+    // }
 
     return Array.isArray(products) ? products : [];
   } catch (err) {
@@ -347,6 +347,24 @@ export const subscribewithsku = async (subDetails, resultCallback) => {
     const products = await getSubscriptions({
       skus: [subDetails.sku],
     });
+
+    // Play has no product for this SKU (not sold in this country / not active):
+    // report it now instead of calling requestSubscription, which would fail with a vague error.
+    if (!products || products.length === 0) {
+      LogError('GP_PRODUCT_UNAVAILABLE', { sku: subDetails?.sku });
+      if (onGoogleBillingResult) {
+        onGoogleBillingResult(
+          googleSubDetails,
+          {
+            success: false,
+            cancelled: false,
+            error: { code: 'PRODUCT_UNAVAILABLE', message: 'Product not available' },
+          },
+          null,
+        );
+      }
+      return;
+    }
 
     let offerToken = "";
 
@@ -384,7 +402,7 @@ export const subscribewithsku = async (subDetails, resultCallback) => {
         googleSubDetails,
         {
           success: false,
-          cancelled: false,
+          cancelled: (err as any)?.code === 'E_USER_CANCELLED',
           error: err,
         },
         null,
@@ -424,7 +442,7 @@ export const subscribe = async (sku, offerToken) => {
         googleSubDetails,
         {
           success: false,
-          cancelled: false,
+          cancelled: (err as any)?.code === 'E_USER_CANCELLED',
           error: err,
         },
         null,

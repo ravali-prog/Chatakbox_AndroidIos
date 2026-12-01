@@ -35,6 +35,11 @@ if (Platform.OS === 'android') {
   Razorpay = require('react-native-customui').default;
 }
 
+// TEMP TEST (remove after testing): a SKU Play does not sell. Only active in debug builds (__DEV__).
+// When set: Google Play is not queried and googleconfig is not sent, so the paywall shows
+// the Google option; tapping it purchases this fake SKU -> Play returns nothing -> native alert.
+const TEST_DUMMY_GOOGLE_SKU = __DEV__ ? '' : '';
+
 function normalizeUpiAppsPayload(payload) {
   const list = Array.isArray(payload?.data)
     ? payload.data
@@ -191,16 +196,18 @@ const PayWall = ({ route }) => {
   };
 
   const appendGoogleConfigToUrl = (paywallUrl, products) => {
-    if (!paywallUrl || !Array.isArray(products) || products.length === 0) {
+    if (!paywallUrl) {
       return paywallUrl;
     }
+    // Empty list is still sent ("W10" = "[]") so the paywall hides Google options Play does not serve.
+    const list = Array.isArray(products) ? products : [];
     // Log full Play response for backend developer (same payload encoded into googleconfig)
     LogData('Paywall googleconfig payload', {
-      count: products.length,
-      productIds: products.map((p) => p?.productId || p?.productIds || p?.sku).filter(Boolean),
-      products,
+      count: list.length,
+      productIds: list.map((p) => p?.productId || p?.productIds || p?.sku).filter(Boolean),
+      products: list,
     });
-    const encoded = encodeGoogleConfigParam(products);
+    const encoded = encodeGoogleConfigParam(list);
     const sep = paywallUrl.indexOf('?') >= 0 ? '&' : '?';
     return `${paywallUrl}${sep}googleconfig=${encodeURIComponent(encoded)}`;
   };
@@ -294,19 +301,18 @@ const PayWall = ({ route }) => {
               }
 
               // Android only: if config has Google SKUs, query Play and append googleconfig
-              if (Platform.OS === 'android') {
+              if (Platform.OS === 'android' && !TEST_DUMMY_GOOGLE_SKU) {
                 const skus = collectGooglePlaySkus(x?.config);
                 if (skus.length > 0) {
+                  let products = [];
                   try {
-                    const products = await queryGoogleProductDetails(skus);
-                    if (products && products.length > 0) {
-                      resolved = appendGoogleConfigToUrl(resolved, products);
-                    } else {
-                      LogData('Paywall googleconfig skipped empty products', { skus });
-                    }
+                    products = await queryGoogleProductDetails(skus);
                   } catch (gpErr) {
-                    LogError('Paywall googleconfig query fail — opening without googleconfig', gpErr);
+                    LogError('Paywall googleconfig query fail — sending empty googleconfig', gpErr);
                   }
+                  // Play returned nothing (or failed): still send googleconfig as [] so the
+                  // paywall hides the Google options instead of showing our backend price.
+                  resolved = appendGoogleConfigToUrl(resolved, products);
                 }
               }
 
@@ -756,6 +762,14 @@ if (paramData.action == "events") {
     });
     setshowLoading(false);
     setShowPaymentText(false);
+    // allow the user to tap a plan again after this failure
+    partnerpagecalled = true;
+    if (!receipt?.cancelled) {
+      Alert.alert(
+        'Purchase not completed',
+        "This plan isn't available for purchase right now. Please try again later or choose another option.",
+      );
+    }
     return;
   }
 
@@ -771,7 +785,11 @@ if (paramData.action == "events") {
 };
 
                 LogData('GP_CALL_SUBSCRIBE', paramData.sku);
-                subscribewithsku(paramData, billingCallback)
+                // TEMP TEST: force the fake SKU (see TEST_DUMMY_GOOGLE_SKU at top of file)
+                const googlePayData = TEST_DUMMY_GOOGLE_SKU
+                  ? { ...paramData, sku: TEST_DUMMY_GOOGLE_SKU }
+                  : paramData;
+                subscribewithsku(googlePayData, billingCallback)
               } else {
                 LogData('GP_SKIPPED_PARTNER_FLAG', {
                   sku: paramData.sku,
