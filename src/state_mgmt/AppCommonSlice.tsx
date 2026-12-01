@@ -18,10 +18,20 @@ const initialState = {
 export const getPaymentConfig = async (url: string, uuid: string, contentgroup: string[]) => {
   try {
     const trigger = { "contentgroup": contentgroup }
-    const payload = { uuid, device: device, action: 2, trigger }
+    // getconfig:true so response includes payment options / Google SKUs for price overlay
+    const payload = { uuid, device: device, action: 2, trigger, getconfig: true }
     const res = await axios.post(url, payload);
-    // return res.data.data.paywall;
-    return res.data?.data?.paywall || res.data?.paywall;
+    // Prefer full data blob (paywall + config); fall back to legacy shapes
+    if (res.data?.data && typeof res.data.data === 'object') {
+      return res.data.data;
+    }
+    if (res.data?.paywall || res.data?.config) {
+      return res.data;
+    }
+    if (typeof res.data?.data?.paywall === 'string') {
+      return { paywall: res.data.data.paywall };
+    }
+    return { paywall: res.data?.paywall };
   } catch (err) {
     return { error: err.message };
   }

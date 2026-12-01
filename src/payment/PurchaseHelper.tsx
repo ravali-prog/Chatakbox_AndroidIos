@@ -295,6 +295,49 @@ const purchase = async (sku: string) => {
 //   }
 // };
 
+/**
+ * Query Play Billing product details for a list of subscription SKUs.
+ * Wraps getSubscriptions (BillingClient.queryProductDetailsAsync).
+ * Returns the raw products array, or [] on failure / empty input.
+ */
+export const queryGoogleProductDetails = async (skus: string[]) => {
+  const list = Array.isArray(skus)
+    ? skus.filter((s) => typeof s === 'string' && s.trim().length > 0)
+    : [];
+  if (list.length === 0) {
+    return [];
+  }
+  try {
+    LogData('GP_QUERY_PRODUCT_DETAILS_START', { skus: list, count: list.length });
+    const products = await getSubscriptions({ skus: list });
+    LogData('GP_QUERY_PRODUCT_DETAILS_RESULT', {
+      skus: list,
+      count: Array.isArray(products) ? products.length : -1,
+      products,
+    });
+
+    // TEMP DEBUG: query each SKU alone to see which Play accepts (revert after debug)
+    for (const sku of list) {
+      try {
+        const one = await getSubscriptions({ skus: [sku] });
+        LogData('GP_QUERY_PRODUCT_DETAILS_ONE', {
+          sku,
+          count: Array.isArray(one) ? one.length : -1,
+          productId: one?.[0]?.productId,
+          products: one,
+        });
+      } catch (oneErr) {
+        LogError('GP_QUERY_PRODUCT_DETAILS_ONE_FAIL', { sku, error: oneErr });
+      }
+    }
+
+    return Array.isArray(products) ? products : [];
+  } catch (err) {
+    LogError('GP_QUERY_PRODUCT_DETAILS_FAIL', { skus: list, error: err });
+    return [];
+  }
+};
+
 export const subscribewithsku = async (subDetails, resultCallback) => {
   try {
     onGoogleBillingResult = resultCallback;

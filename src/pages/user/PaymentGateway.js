@@ -17,7 +17,8 @@ import { WebView } from 'react-native-webview';
 import { useNavigation } from '@react-navigation/native';
 import { getPaymentConfig, getPrivileges, notifyTransaction } from '../../state_mgmt/AppCommonSlice'
 import { API_KEY, EVENT_SUBSCRIPTION, LOCAL_EVENTS, LogData, LogError, USER_UUID } from '../../app_config/AppConstants'
-import { invokeRazorpay, subscribe, subscribewithsku, purchaseIOS } from '../../payment/PurchaseHelper';
+import { invokeRazorpay, subscribe, subscribewithsku, purchaseIOS, queryGoogleProductDetails } from '../../payment/PurchaseHelper';
+import { btoa } from 'react-native-quick-base64';
 import CustomModal from '../../data_models/CustomDialogTypes';
 import ConfirmModal from '../../data_models/ConfirmationTypes';
 //import LoadingSpinner from '../../ui_components/widgets/LoadingSpinner';
@@ -159,6 +160,51 @@ const PayWall = ({ route }) => {
     return '';
   };
 
+  /** Collect unique GOOGLEPLAY skus from action-2 getconfig response. */
+  const collectGooglePlaySkus = (config) => {
+    const skus = [];
+    if (!Array.isArray(config)) {
+      return skus;
+    }
+    config.forEach((pkg) => {
+      const options = pkg?.paymentoptions;
+      if (!Array.isArray(options)) {
+        return;
+      }
+      options.forEach((opt) => {
+        if (opt?.mode === 'GOOGLEPLAY' && typeof opt.sku === 'string' && opt.sku.trim()) {
+          const sku = opt.sku.trim();
+          if (skus.indexOf(sku) === -1) {
+            skus.push(sku);
+          }
+        }
+      });
+    });
+    return skus;
+  };
+
+  /** URL-safe base64 of JSON (for googleconfig query param). */
+  const encodeGoogleConfigParam = (products) => {
+    const json = JSON.stringify(products);
+    const b64 = btoa(json);
+    return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  };
+
+  const appendGoogleConfigToUrl = (paywallUrl, products) => {
+    if (!paywallUrl || !Array.isArray(products) || products.length === 0) {
+      return paywallUrl;
+    }
+    // Log full Play response for backend developer (same payload encoded into googleconfig)
+    LogData('Paywall googleconfig payload', {
+      count: products.length,
+      productIds: products.map((p) => p?.productId || p?.productIds || p?.sku).filter(Boolean),
+      products,
+    });
+    const encoded = encodeGoogleConfigParam(products);
+    const sep = paywallUrl.indexOf('?') >= 0 ? '&' : '?';
+    return `${paywallUrl}${sep}googleconfig=${encodeURIComponent(encoded)}`;
+  };
+
   const prefetchInstalledUpiApps = () => {
     if (Platform.OS !== 'android' || !Razorpay || typeof Razorpay.getAppsWhichSupportUPI !== 'function') {
       upiAppsRef.current = { packages: [], promise: Promise.resolve([]) };
@@ -233,15 +279,39 @@ const PayWall = ({ route }) => {
         const resp = getPaymentConfig(intent.url, USER_UUID, intent.contentgroup)
         // const paywallurl = resp.data.data.paywallurl
         if (resp) {
-          resp.then(x => {
+          resp.then(async (x) => {
             try {
-              const resolved = resolvePaywallUri(x);
-              if (resolved) {
-                seturl(resolved);
-              } else {
-                setshowLoading(false)
-                LogError("Paywall getPaywallUrl invalid paywall uri", x);
+              if (x?.error) {
+                setshowLoading(false);
+                LogError("Paywall getPaywallUrl getPaymentConfig error", x);
+                return;
               }
+              let resolved = resolvePaywallUri(x);
+              if (!resolved) {
+                setshowLoading(false);
+                LogError("Paywall getPaywallUrl invalid paywall uri", x);
+                return;
+              }
+
+              // Android only: if config has Google SKUs, query Play and append googleconfig
+              if (Platform.OS === 'android') {
+                const skus = collectGooglePlaySkus(x?.config);
+                if (skus.length > 0) {
+                  try {
+                    const products = await queryGoogleProductDetails(skus);
+                    if (products && products.length > 0) {
+                      resolved = appendGoogleConfigToUrl(resolved, products);
+                    } else {
+                      LogData('Paywall googleconfig skipped empty products', { skus });
+                    }
+                  } catch (gpErr) {
+                    LogError('Paywall googleconfig query fail — opening without googleconfig', gpErr);
+                  }
+                }
+              }
+
+              LogData('Paywall WebView URL', { url: resolved });
+              seturl(resolved);
               // setTxnHistory(true)
             } catch (error) {
               setshowLoading(false)
